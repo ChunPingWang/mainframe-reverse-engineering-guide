@@ -12,6 +12,7 @@
 3. [案例二：ACCTINQ 放款帳戶查詢交易](#3-案例二acctinq-放款帳戶查詢交易)
 4. [兩案例的交叉對照](#4-兩案例的交叉對照)
 5. [附錄：示範原始碼](#5-附錄示範原始碼)
+6. [授權條款](#6-授權條款)
 
 ---
 
@@ -920,3 +921,9 @@ cobc -x -std=ibm -I copy src/PENCALC.cbl -o pencalc
 ```
 
 ACCTINQ 需要 CICS 前置處理器，無法直接用 GnuCOBOL 編譯。
+
+---
+
+# 6. 授權條款
+
+本專案的文件、圖檔與示範程式碼採用 [MIT License](LICENSE)。
