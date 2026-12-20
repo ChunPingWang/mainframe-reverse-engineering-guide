@@ -7,12 +7,57 @@
 
 ## 目錄
 
+0. [為什麼寫這份指南](#為什麼寫這份指南)
 1. [文件風格建議](#1-文件風格建議)
 2. [案例一：PENCALC 逾期罰息批次](#2-案例一pencalc-逾期罰息批次)
 3. [案例二：ACCTINQ 放款帳戶查詢交易](#3-案例二acctinq-放款帳戶查詢交易)
 4. [兩案例的交叉對照](#4-兩案例的交叉對照)
 5. [附錄：示範原始碼](#5-附錄示範原始碼)
 6. [授權條款](#6-授權條款)
+
+---
+
+# 為什麼寫這份指南
+
+許多核心轉型團隊做逆向工程時，溝通語言仍停留在 COBOL 思維：文件照著 Program 和 Paragraph 的順序寫，欄位沿用 `WS-`、`ACCT-` 開頭的名稱。寫的人看得懂，但接手開發新系統的人不一定能理解。
+
+這份指南的主張是**換一套描述語言**：用 C4 描述架構，用 UML 描述結構與行為，用 API 契約描述介面，用 Given/When/Then 描述規則。COBOL 名稱只留作追溯原始碼的依據。
+
+## 同一段程式，兩種寫法
+
+以 PENCALC 的罰息計算為例。
+
+**COBOL 思維的寫法**
+
+> `3000-CHECK-OVERDUE` 計算 `WS-DAYS-OVERDUE`，大於 `WS-GRACE-DAYS` 時 PERFORM `3100-SET-RATE`，再 PERFORM `3200-CALC-PENALTY` THRU `3200-EXIT`。`3200-CALC-PENALTY` 以 COMPUTE ROUNDED 計算 `WS-PENALTY`，再與 `WS-PENALTY-CAP` 比較，較大時以 MOVE 取代，最後 REWRITE `ACCT-REC`。
+
+內容沒有錯，但讀者要先懂 COBOL，而且看不出哪些是業務規則、哪些只是實作細節。
+
+**現代開發者看得懂的寫法**
+
+> 正常戶逾期超過 30 天時，每日批次會計算罰息：本金 × 日利率 × 逾期天數，四捨五入到分，上限為本金的 20%。
+>
+> - 規則：BR-PEN-002、BR-PEN-005、BR-PEN-006（2.6 節）
+> - 資料：`LoanAccount.penaltyAmount`（2.5 節）
+> - 待確認：本金 5,000 萬以上時，舊系統的上限會算錯（2.7 節第 3 項）
+
+| 現代開發者會問的問題 | COBOL 思維的文件 | 這份指南的做法 |
+|---|---|---|
+| 這個系統跟誰有關係？ | 程式清單 | C4 Context 圖 |
+| 有哪些可獨立執行的單元和資料儲存？ | JCL、CSD、檔案清單 | C4 Container 圖 |
+| 核心的業務概念是什麼？ | Copybook 欄位表 | UML 類別圖、詞彙表 |
+| 我要呼叫什麼、會拿到什麼？ | BMS 畫面規格 | API 契約 |
+| 規則是什麼、怎麼測？ | Paragraph 說明 | Given/When/Then、測試案例 |
+| 哪些行為不能漏掉？ | 通常沒有寫 | 隱性行為清單、驗證等級 |
+
+## 怎麼讀
+
+| 你的角色 | 建議先看 |
+|---|---|
+| 現代應用程式開發者 | 1.2 節的 C4 圖 → 1.4 節的類別圖 → 2.6、3.3、3.7 節 |
+| COBOL／主機人員 | 1.1 節概念對照表 → 2.4、3.5 節 → 檢查 2.7、3.8 節是否正確 |
+| 業務或稽核人員 | 2.6、3.7 節的規則 → 2.12、3.12 節的待確認事項 |
+| 架構師、專案經理 | 1.2、1.8、1.9 節 → 第 4 章 |
 
 ---
 
@@ -42,22 +87,180 @@
 
 ## 1.2 用 C4 Model 分層描述架構
 
-- **Context**：系統跟外部系統、使用者、檔案交換之間的關係。
-- **Container**：CICS 線上區、Batch 區、DB2、VSAM、MQ 怎麼分布。
-- **Component**：各 Program 依業務領域分組。
-- **Code**：只針對關鍵 Program 往下寫。
+C4 由粗到細分四層，讀者可以停在自己需要的那一層。
+
+| 層級 | 回答的問題 | 大型主機上對應什麼 | 主要讀者 |
+|---|---|---|---|
+| 1. Context | 系統跟哪些人、哪些系統往來？ | 使用單位、外部系統、檔案交換 | 所有人 |
+| 2. Container | 有哪些可執行的單元和資料儲存？ | CICS 交易、批次 Job、VSAM、DB2、MQ | 架構師、開發者、維運 |
+| 3. Component | 單元裡有哪些職責？ | 依**業務職責**分組的 Paragraph 或副程式 | 開發者 |
+| 4. Code | 關鍵部分怎麼實作？ | 只針對關鍵程式，用 UML 類別圖 | 開發者 |
+
+> C4 的 Container 是「可獨立執行或儲存資料的單元」，不是 Docker container。
+
+以下用本指南的兩個案例示範。COBOL 名稱放在括號裡，只作為追溯用。
+
+### 第 1 層：Context
+
+```mermaid
+flowchart TB
+    TELLER["<b>分行櫃員</b><br/>[人員]<br/>查詢帳戶與應繳金額"]
+    OPS["<b>營運／催收人員</b><br/>[人員]<br/>檢視罰息與例外"]
+    SYS["<b>放款帳戶系統</b><br/>[軟體系統]<br/>計算逾期罰息、提供帳戶查詢"]
+    SCHED["<b>排程系統</b><br/>[外部系統]"]
+    EOD["<b>日終入帳</b><br/>[外部系統]"]
+    AUD["<b>稽核</b><br/>[外部系統]"]
+    TELLER -->|"查詢帳戶"| SYS
+    SYS -->|"提供罰息報表"| OPS
+    SCHED -->|"每營業日 23:30 啟動批次"| SYS
+    EOD -->|"必須先完成"| SYS
+    SYS -->|"送出異常查詢紀錄"| AUD
+    classDef person fill:#1e3a8a,color:#fff,stroke:#1e3a8a
+    classDef system fill:#2563eb,color:#fff,stroke:#2563eb
+    classDef ext fill:#64748b,color:#fff,stroke:#64748b
+    class TELLER,OPS person
+    class SYS system
+    class SCHED,EOD,AUD ext
+```
+
+### 第 2 層：Container
+
+```mermaid
+flowchart TB
+    TELLER["<b>分行櫃員</b><br/>[人員]"]
+    OPS["<b>營運／催收人員</b><br/>[人員]"]
+    SCHED["<b>排程系統</b><br/>[外部系統]"]
+    subgraph SYS["放款帳戶系統"]
+        INQ["<b>帳戶查詢</b><br/>[線上應用：CICS／COBOL]<br/>（ACCTINQ）"]
+        PEN["<b>罰息批次</b><br/>[批次應用：JCL／COBOL]<br/>（PENCALCJ、PENCALC）"]
+        AUDQ[("<b>稽核佇列</b><br/>[佇列：CICS TD Queue]")]
+        DB[("<b>放款帳戶主檔</b><br/>[資料儲存：VSAM KSDS]")]
+        BK[("<b>主檔備份</b><br/>[資料儲存：GDG]")]
+        RPT[("<b>罰息報表</b><br/>[檔案：GDG]")]
+    end
+    TELLER -->|"輸入帳號 [3270]"| INQ
+    SCHED -->|"啟動"| PEN
+    INQ -->|"連續查無 3 次時寫入"| AUDQ
+    INQ -->|"讀取"| DB
+    PEN -->|"讀取、更新罰息"| DB
+    PEN -->|"執行前備份"| BK
+    PEN -->|"產出"| RPT
+    RPT --> OPS
+    classDef person fill:#1e3a8a,color:#fff,stroke:#1e3a8a
+    classDef app fill:#2563eb,color:#fff,stroke:#2563eb
+    classDef store fill:#dbeafe,color:#1e3a8a,stroke:#2563eb
+    classDef ext fill:#64748b,color:#fff,stroke:#64748b
+    class TELLER,OPS person
+    class INQ,PEN app
+    class DB,BK,RPT,AUDQ store
+    class SCHED ext
+```
+
+這張圖直接看得出最重要的架構問題：**兩個應用程式共用同一個資料儲存**，拆服務時要先決定誰擁有資料（見第 4 章）。
+
+### 第 3 層：Component（罰息批次）
+
+```mermaid
+flowchart TB
+    subgraph PEN["罰息批次"]
+        RUN["<b>批次控制</b><br/>逐筆處理帳戶、統計、回報結果"]
+        ELI["<b>計息資格判斷</b><br/>正常戶，且逾期超過寬限期"]
+        RATE["<b>利率決定</b><br/>依帳戶類型"]
+        CALC["<b>罰息計算</b><br/>公式、捨入、上限"]
+        REP["<b>結果輸出</b><br/>報表明細與例外"]
+    end
+    DB[("放款帳戶主檔")]
+    RPT[("罰息報表")]
+    RUN -->|"讀取"| DB
+    RUN --> ELI
+    ELI --> RATE
+    ELI --> CALC
+    CALC -->|"更新罰息"| DB
+    CALC --> REP
+    REP --> RPT
+```
+
+| Component | 業務規則 | 追溯到 COBOL |
+|---|---|---|
+| 批次控制 | BR-PEN-007 | `0000-MAIN`、`1000-INIT`、`8000-READ-ACCT`、`9000-TERM` |
+| 計息資格判斷 | BR-PEN-001、002 | `2000-PROCESS`、`3000-CHECK-OVERDUE` |
+| 利率決定 | BR-PEN-004 | `3100-SET-RATE` |
+| 罰息計算 | BR-PEN-003、005、006、008 | `3200-CALC-PENALTY` |
+| 結果輸出 | — | `3200-CALC-PENALTY` 後段、`7000-WRITE-ERROR` |
+
+Component 依**職責**劃分，不是一個 Paragraph 對一個方塊。例如 `3200-CALC-PENALTY` 同時負責計算、更新和輸出，在這裡就拆成不同職責。第 4 層的類別圖見 1.4 節。
 
 ## 1.3 介面寫成 API 契約
 
 - 每個 CICS 交易寫成類似 OpenAPI 的格式：輸入、輸出、錯誤碼。
 - Copybook 轉成 JSON Schema 或 TypeScript／Java class，並註明原始欄位名稱、長度、型別、offset。
 
-## 1.4 流程用圖表，不要貼程式碼
+## 1.4 用 UML 描述結構與行為，不要貼程式碼
 
-- **時序圖**：線上交易的呼叫鏈。
-- **流程圖／DAG**：JCL 批次的步驟、相依關係、restart 點。
-- **狀態圖**：帳戶、訂單之類的生命週期。
-- 建議用 **Mermaid**，跟 Markdown 一起放在 Git 裡做版本控管。
+C4 回答「系統由什麼組成」，UML 回答「內部長什麼樣、怎麼運作」。不需要畫滿所有 UML 圖，依問題挑選：
+
+| 想說明什麼 | 用哪種圖 | 取代的 COBOL 資料 | 本指南的範例 |
+|---|---|---|---|
+| 業務概念與關係 | 類別圖 | Copybook、88-level | 本節下方 |
+| 線上交易的呼叫順序 | 時序圖 | `EXEC CICS` 指令、COMMAREA | 3.4 節 |
+| 狀態如何變化 | 狀態圖 | `EVALUATE`、旗標變數 | 3.4 節 |
+| 判斷邏輯與處理步驟 | 活動圖（Mermaid 用流程圖表示） | `IF`、`PERFORM`、`GO TO` | 2.4 節 |
+| 批次步驟與相依關係 | 活動圖或 DAG | JCL Step、`COND` | 2.3 節 |
+
+建議用 **Mermaid**，跟 Markdown 一起放在 Git 裡做版本控管。
+
+### 範例：領域模型（類別圖）
+
+這是從兩支程式整理出的**業務概念**，不是把 Copybook 逐欄照搬，所以沒有 `FILLER`，罰息政策也獨立成一個概念。
+
+```mermaid
+classDiagram
+    class LoanAccount {
+        +String accountNo
+        +AccountStatus status
+        +AccountType accountType
+        +Decimal principal
+        +Date dueDate
+        +Decimal penaltyAmount
+        +Date lastCalculatedDate
+        +daysOverdue(asOf) int
+        +totalDue() Decimal
+    }
+    class PenaltyPolicy {
+        +int graceDays = 30
+        +Decimal capRatio = 20%
+        +dailyRate(type) Decimal
+        +calculate(account, asOf) PenaltyResult
+    }
+    class PenaltyResult {
+        +Decimal amount
+        +boolean capped
+        +String remark
+    }
+    class InquirySession {
+        +String lastAccountNo
+        +int consecutiveNotFound
+        +isLimitReached() boolean
+    }
+    class AccountStatus {
+        <<enumeration>>
+        ACTIVE
+        CLOSED
+        FROZEN
+        UNKNOWN
+    }
+    class AccountType {
+        <<enumeration>>
+        PERSONAL
+        BUSINESS
+        OTHER
+    }
+    LoanAccount --> AccountStatus
+    LoanAccount --> AccountType
+    PenaltyPolicy ..> LoanAccount : 評估
+    PenaltyPolicy ..> PenaltyResult : 產生
+    InquirySession ..> LoanAccount : 查詢
+```
 
 ## 1.5 業務規則跟技術實作分開寫
 
@@ -99,13 +302,13 @@
 ```
 docs/
 ├── 00-overview.md          # 系統目的、C4 Context 圖、概念對照表
-├── 01-architecture.md      # Container/Component 圖
+├── 01-architecture.md      # C4 Container／Component 圖
 ├── 02-domains/
 │   ├── account/
 │   │   ├── api-contracts.md    # CICS 交易 → API 契約
-│   │   ├── data-models.md      # Copybook → Schema
+│   │   ├── data-models.md      # Copybook → UML 類別圖、Schema
 │   │   ├── business-rules.md   # Given/When/Then
-│   │   └── flows.md            # 時序圖、狀態圖
+│   │   └── flows.md            # UML 時序圖、狀態圖、活動圖
 │   └── settlement/
 ├── 03-batch-jobs.md        # JCL → DAG
 ├── 04-data-stores.md       # DB2 / VSAM 對照
@@ -120,7 +323,7 @@ docs/
 | 區塊 | 重點 |
 |---|---|
 | ① 整理前 | 程式還在跑，卻沒人看得懂：要先學 COBOL、JCL、CICS；規則散在各段落；不知道哪些行為不能漏掉。2 支程式、5 個原始檔。逐段翻譯只會得到「看得懂的 COBOL」。 |
-| ② 4 個做法 | 概念對照表／API 契約／Given-When-Then／用圖表不貼程式碼 |
+| ② 4 個做法 | 概念對照表／API 契約／Given-When-Then／用 C4 與 UML 圖表，不貼程式碼 |
 | ③ 結果與提醒 | 16 條業務規則、31 個測試案例、2 份 Java 參考寫法。業務人員也能幫忙確認；能驗證新舊系統是否等價；不必等上線才發現隱性行為。 |
 | 最容易漏掉 | 本金剛好 5,000 萬時罰息變成 0；上限無條件捨去而罰息四捨五入；查無帳號時畫面殘留上一筆金額；失敗次數限制重新進入交易就歸零 |
 
@@ -202,6 +405,8 @@ flowchart TD
 | 已經重跑過整個 Job | `BKUP(0)` 是第二次執行前的備份，可能已含部分更新；要還原到最初狀態須用 `BKUP(-1)` |
 
 ## 2.4 程式結構
+
+> 這一節用來追溯原始碼。只想了解業務行為，請直接看本節最後的判斷流程圖和 2.6 節。
 
 ```mermaid
 flowchart TD
@@ -639,6 +844,8 @@ stateDiagram-v2
 ```
 
 ## 3.5 程式結構
+
+> 這一節用來追溯原始碼。只想了解業務行為，請看 3.4 節和 3.7 節。
 
 ```mermaid
 flowchart TD
